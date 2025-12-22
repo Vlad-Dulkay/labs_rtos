@@ -1,149 +1,111 @@
 #include <stdio.h>
-#include <string.h>
+#include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "sdkconfig.h"
 
-#define IDX             3
-#define NTASKS          3
-#define TLS_IDX_V1      1
-#define TLS_IDX_V2      0
-#define BASE_CYCLES     19600UL
-#define STEP_CYCLES     800UL
-#define BURST_MAX       4
-
-typedef enum { MODE_DELAY = 0, MODE_BUSY = 1 } run_mode_t;
-
-typedef struct {
-    char     name[12];
-    uint32_t iter;
-    uint32_t checksum;
-    uint32_t delayTicksOrCycles;
-    uint32_t seed;
-    char     line1[BURST_MAX][64];
-    uint8_t  bcnt;
-} task_context_t;
-
-typedef struct {
-    run_mode_t mode;
-    uint8_t    burstCount;
-    uint32_t   baseDelayMs;
-    uint32_t   baseCycles;
-} profile_t;
-
-static inline void busy_loop(uint32_t cycles)
+/* ===== Sensor data type ===== */
+typedef struct
 {
-    volatile uint32_t x = 0;
-    for (uint32_t i = 0; i < cycles; ++i) {
-        x += i;
-    }
-    (void)x;
-}
+    uint32_t id;
+    float    temp;
+} SensorData_t;
 
-static uint8_t crc8_sae_j1850(const uint8_t* data, size_t len)
-{
-    uint8_t crc = 0xFF;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (uint8_t b = 0; b < 8; ++b) {
-            if (crc & 0x80) crc = (uint8_t)((crc << 1) ^ 0x1D);
-            else crc <<= 1;
-        }
-    }
-    return (uint8_t)(crc ^ 0xFF);
-}
+/* ===== Settings ===== */
+#define QUEUE_LEN        10
+#define SEND_TIMEOUT_MS  200
+#define RECV_TIMEOUT_MS  1000
 
-static uint32_t checksum_update(uint32_t iter, uint32_t seed)
-{
-    uint8_t buf[8];
-    memcpy(buf, &iter, 4);
-    memcpy(buf + 4, &seed, 4);
-    return (uint32_t)crc8_sae_j1850(buf, sizeof(buf));
-}
+static QueueHandle_t xQueue = NULL;
 
-static void burst_flush(task_context_t* ctx)
-{
-    for (uint8_t k = 0; k < ctx->bcnt; ++k) {
-        printf("%s\n", ctx->line1[k]);
-    }
-    ctx->bcnt = 0;
-}
+static void vProducer(void* pvParameters);
+static void vConsumer(void* pvParameters);
 
-static void vWorker(void* arg)
-{
-    int i = (int)(uintptr_t)arg;
-
-    task_context_t* ctx = pvPortMalloc(sizeof(task_context_t));
-    profile_t* prof = pvPortMalloc(sizeof(profile_t));
-    configASSERT(ctx && prof);
-
-    memset(ctx, 0, sizeof(*ctx));
-    snprintf(ctx->name, sizeof(ctx->name), "T%02d_%d", IDX, i);
-    ctx->seed = IDX;
-
-    prof->mode = MODE_BUSY;
-    prof->burstCount = 3;
-    prof->baseDelayMs = 0;
-    prof->baseCycles = BASE_CYCLES;
-
-    vTaskSetThreadLocalStoragePointer(NULL, TLS_IDX_V1, ctx);
-    vTaskSetThreadLocalStoragePointer(NULL, TLS_IDX_V2, prof);
-
-    uint32_t Ni = 10 * NTASKS + IDX;
-
-    for (uint32_t n = 0; n < Ni; ++n) {
-        ctx->iter++;
-        ctx->checksum = checksum_update(ctx->iter, ctx->seed);
-
-        TickType_t tick = xTaskGetTickCount();
-
-        snprintf(
-            ctx->line1[ctx->bcnt],
-            sizeof(ctx->line1[0]),
-            "[Task %s] Tick:%lu Iter:%lu Sum:0x%08lX",
-            ctx->name,
-            (unsigned long)tick,
-            (unsigned long)ctx->iter,
-            (unsigned long)ctx->checksum
-        );
-
-        ctx->bcnt++;
-        if (ctx->bcnt >= prof->burstCount || ctx->bcnt >= BURST_MAX) {
-            burst_flush(ctx);
-        }
-
-        uint32_t cyc = prof->baseCycles + STEP_CYCLES * i;
-        ctx->delayTicksOrCycles = cyc;
-        busy_loop(cyc);
-        taskYIELD();
-    }
-
-    if (ctx->bcnt) {
-        burst_flush(ctx);
-    }
-
-    printf("Task finished %s\n", ctx->name);
-
-    vPortFree(ctx);
-    vPortFree(prof);
-
-    vTaskSetThreadLocalStoragePointer(NULL, TLS_IDX_V1, NULL);
-    vTaskSetThreadLocalStoragePointer(NULL, TLS_IDX_V2, NULL);
-
-    vTaskDelete(NULL);
-}
-
+/* ===== app_main ===== */
 void app_main(void)
 {
-    for (int i = 0; i < NTASKS; ++i) {
-        BaseType_t ok = xTaskCreate(
-            vWorker,
-            "Task",
+    printf("Lab3 Sensor Queue START\n");
+
+    /* Create queue */
+    xQueue = xQueueCreate(QUEUE_LEN, sizeof(SensorData_t));
+    configASSERT(xQueue != NULL);
+
+    /* Producer task */
+    configASSERT(
+        xTaskCreate(
+            vProducer,
+            "SensorProducer",
             2048,
-            (void*)(uintptr_t)i,
-            tskIDLE_PRIORITY + 1,
+            NULL,
+            2,
             NULL
-        );
-        configASSERT(ok == pdPASS);
+        ) == pdPASS
+    );
+
+    /* Consumer task */
+    configASSERT(
+        xTaskCreate(
+            vConsumer,
+            "SensorConsumer",
+            2048,
+            NULL,
+            1,
+            NULL
+        ) == pdPASS
+    );
+}
+
+/* ===== Producer Task ===== */
+static void vProducer(void* pvParameters)
+{
+    (void)pvParameters;
+
+    SensorData_t sensor;
+    sensor.id = 1;
+    sensor.temp = 25.0f;
+
+    for (;;)
+    {
+        if (xQueueSend(xQueue, &sensor, pdMS_TO_TICKS(SEND_TIMEOUT_MS)) == pdPASS)
+        {
+            printf("[Producer] Sensor ID=%lu Temp=%.2f C\n",
+                   (unsigned long)sensor.id,
+                   sensor.temp);
+        }
+        else
+        {
+            printf("[Producer] QUEUE FULL\n");
+        }
+
+        /* Imitation of sensor update */
+        sensor.id++;
+        sensor.temp += 0.5f;
+        if (sensor.temp > 30.0f)
+            sensor.temp = 25.0f;
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+/* ===== Consumer Task ===== */
+static void vConsumer(void* pvParameters)
+{
+    (void)pvParameters;
+
+    SensorData_t sensor;
+
+    for (;;)
+    {
+        if (xQueueReceive(xQueue, &sensor, pdMS_TO_TICKS(RECV_TIMEOUT_MS)) == pdPASS)
+        {
+            printf("[Consumer] Sensor ID=%lu Temp=%.2f C\n",
+                   (unsigned long)sensor.id,
+                   sensor.temp);
+        }
+        else
+        {
+            printf("[Consumer] TIMEOUT\n");
+        }
     }
 }
