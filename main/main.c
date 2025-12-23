@@ -21,16 +21,14 @@ void DUVL_T3(void* pvParameters);
 
 void app_main(void)
 {
-    printf( "Starting Lab 1 tasks...\n" );
-    
     /*
     priority 
     if (ID == 2) -> t1>t2>t3
     else t2>t1>t3
     */
-    xTaskCreate(DUVL_T1, "DUVL_T1", 4096, NULL, 2, NULL);
-    xTaskCreate(DUVL_T2, "DUVL_T2", 4096, NULL, 3, NULL);
-    xTaskCreate(DUVL_T3, "DUVL_T3", 4096, NULL, 1, NULL);
+    xTaskCreate(DUVL_T1, "DUVL_T1", 2048, NULL, 2, NULL);
+    xTaskCreate(DUVL_T2, "DUVL_T2", 2048, NULL, 3, NULL);
+    xTaskCreate(DUVL_T3, "DUVL_T3", 2048, NULL, 1, NULL);
 }
 
 void DUVL_T1(void *pvParameters)
